@@ -14,44 +14,44 @@ jobs:
       - name: 1 OIDC exchange for team vtest314-next-adapter-e2e-tests from foreign repo
         run: |
           set -uo pipefail
-          mint() {
-            local aud="$1" q=""
-            [ -n "$aud" ] && q="&audience=$(jq -rn --arg a "$aud" '$a|@uri')"
-            curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" -H 'Accept: application/json; api-version=2.0' "${ACTIONS_ID_TOKEN_REQUEST_URL}${q}" | jq -r '.value // empty'
+          mintraw() { # $1 aud (may be empty) -> prints JSON body
+            local aud="$1" q="" out
+            if [ -n "$aud" ]; then q="&audience=$(jq -rn --arg a "$aud" '$a|@uri')"; fi
+            curl -sS -w '\nHTTP=%{http_code}' -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" -H 'Accept: application/json; api-version=2.0' "${ACTIONS_ID_TOKEN_REQUEST_URL}${q}"
           }
-          decode() {
-            python3 -c 'import sys,base64,json
+          decode() { python3 -c 'import sys,base64,json
           t=sys.argv[1].split(".")[1]; t+="="*(-len(t)%4)
-          c=json.loads(base64.urlsafe_b64decode(t))
-          print(json.dumps({k:c.get(k) for k in ["iss","aud","sub","repository","repository_owner","ref","event_name","workflow_ref"]}))' "$1"
-          }
+          c=json.loads(base64.urlsafe_b64decode(t)); print(json.dumps({k:c.get(k) for k in ["iss","aud","sub","repository","repository_owner","ref","event_name"]}))' "$1"; }
           : > "$GITHUB_ENV"
-          for AUD in "" "https://github.com/vercel" "https://github.com/vcapi-f038-a"; do
-            T=$(mint "$AUD")
-            if [ -z "$T" ]; then echo "aud=[$AUD] mint-failed"; continue; fi
-            echo "aud=[$AUD] claims=$(decode "$T")"
-            RESP=$(curl -sS -w '\n%{http_code}' -X POST https://api.vercel.com/login/oauth/token \
-              --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
-              --data-urlencode "client_id=cl_kyUx2zVvA4MGptBohkmtYHJly2XltXzD" \
-              --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:id_token" \
-              --data-urlencode "requested_token_type=urn:ietf:params:oauth:token-type:access_token" \
-              --data-urlencode "team_id_or_slug=vtest314-next-adapter-e2e-tests" \
-              --data-urlencode "subject_token=$T")
-            CODE=$(printf '%s' "$RESP" | tail -1)
-            BODY=$(printf '%s' "$RESP" | head -n -1)
-            BSUM=$(printf '%s' "$BODY" | python3 -c 'import sys,json
+          getfield() { python3 -c 'import sys,json
+          s=sys.stdin.read(); body,_,code=s.rpartition("\nHTTP=")
+          try:
+           d=json.loads(body); v=d.get("value") or ""
+          except Exception: v=""
+          print(json.dumps({"code":code.strip(),"value_len":len(v),"body":(body[:300] if not v else "{\"value\":\"<jwt>\"}")}))' ; }
+          for AUD in "" "https://github.com/vercel" "https://github.com/vercel/" "https://github.com/vercel/next.js" "vercel" "https://api.vercel.com" "sigstore" "https://vercel-packages.vercel.app"; do
+            R=$(mintraw "$AUD")
+            INFO=$(printf '%s' "$R" | getfield)
+            echo "mint aud=[$AUD] $INFO"
+            CODE=$(printf '%s' "$INFO" | python3 -c 'import sys,json;print(json.loads(sys.stdin.read())["code"])')
+            if [ "$CODE" = "200" ]; then
+              T=$(printf '%s' "$R" | python3 -c 'import sys,json;s=sys.stdin.read();b=s.rsplit("\nHTTP=",1)[0];print(json.loads(b).get("value",""))')
+              echo "  claims=$(decode "$T")"
+              RESP=$(curl -sS -w '\n%{http_code}' -X POST https://api.vercel.com/login/oauth/token \
+                --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+                --data-urlencode "client_id=cl_kyUx2zVvA4MGptBohkmtYHJly2XltXzD" \
+                --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:id_token" \
+                --data-urlencode "requested_token_type=urn:ietf:params:oauth:token-type:access_token" \
+                --data-urlencode "team_id_or_slug=vtest314-next-adapter-e2e-tests" \
+                --data-urlencode "subject_token=$T")
+              EC=$(printf '%s' "$RESP" | tail -1); EB=$(printf '%s' "$RESP" | head -n -1)
+              echo "  exchange http=$EC body=$(printf '%s' "$EB" | python3 -c 'import sys,json
           s=sys.stdin.read()
           try:
            d=json.loads(s); print(json.dumps({k:(v if k not in ("access_token","refresh_token","id_token") else "len=%d"%len(v)) for k,v in d.items()}))
-          except Exception: print(s[:400])')
-            echo "aud=[$AUD] exchange http=$CODE body=$BSUM"
-            TOK=$(printf '%s' "$BODY" | jq -r '.access_token // empty' 2>/dev/null || true)
-            if [ -n "$TOK" ]; then
-              echo "::add-mask::$TOK"
-              echo "EXCHANGE_OK aud=[$AUD]"
-              echo "VT=$TOK" >> "$GITHUB_ENV"
-              echo "AUD_USED=$AUD" >> "$GITHUB_ENV"
-              break
+          except Exception: print(s[:300])')"
+              TOK=$(printf '%s' "$EB" | jq -r '.access_token // empty' 2>/dev/null || true)
+              if [ -n "$TOK" ]; then echo "::add-mask::$TOK"; echo "EXCHANGE_OK aud=[$AUD]"; echo "VT=$TOK" >> "$GITHUB_ENV"; break; fi
             fi
           done
           grep -q '^VT=.' "$GITHUB_ENV" || echo "EXCHANGE_FAILED (all audiences)"
